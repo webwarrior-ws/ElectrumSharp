@@ -14,43 +14,6 @@ type ServerTooOldException(message) =
     inherit IncompatibleProtocolException(message)
 
 module Electrum =
-
-    // last version of the protocol [1] as of electrum's source code [2] at the time of
-    // writing this... actually this changes relatively rarely (one of the last changes
-    // was for 2.4 version [3] (changes documented here[4])
-    // [1] https://electrumx-spesmilo.readthedocs.io/en/latest/protocol.html
-    // [2] https://github.com/spesmilo/electrum/blob/master/lib/version.py
-    // [3] https://github.com/spesmilo/electrum/commit/118052d81597eff3eb636d242eacdd0437dabdd6
-    // [4] https://electrumx-spesmilo.readthedocs.io/en/latest/protocol-changes.html
-    let private PROTOCOL_VERSION_SUPPORTED = Version "1.4"
-
-    let private Handshake
-        (jsonRpcClient: JsonRpcTcpClient)
-        (timeout: TimeSpan)
-        (walletName: string)
-        : Async<ElectrumClient> =
-        let stratumClient = new ElectrumClient(jsonRpcClient, timeout)
-        async {
-            let! versionSupportedByServer =
-                try
-                    stratumClient.ServerVersion walletName PROTOCOL_VERSION_SUPPORTED
-                with
-                | :? RemoteInvocationException as ex ->
-                    if (ex.ErrorCode = 1 && ex.Message.StartsWith "unsupported protocol version" &&
-                                            ex.Message.EndsWith (PROTOCOL_VERSION_SUPPORTED.ToString())) then
-
-                        // FIXME: even if this ex is already handled to ignore the server, we should report to sentry as WARN
-                        raise <| ServerTooNewException(sprintf "Version of server rejects our client version (%s)"
-                                                               (PROTOCOL_VERSION_SUPPORTED.ToString()))
-                    else
-                        reraise()
-            if versionSupportedByServer < PROTOCOL_VERSION_SUPPORTED then
-                raise (ServerTooOldException (sprintf "Version of server is older (%s) than the client (%s)"
-                                                      (versionSupportedByServer.ToString())
-                                                      (PROTOCOL_VERSION_SUPPORTED.ToString())))
-            return stratumClient
-        }
-
     /// Creates a client over TLS (e.g. against port 50002 of a standard Electrum server).
     /// Pass Some certificateValidator to accept self-signed / pinned certificates
     /// (common with Electrum servers), or None for default .NET validation
@@ -61,18 +24,17 @@ module Electrum =
         (timeout: TimeSpan)
         (walletName: string)
         (certificateValidator: Option<TlsCertificateValidator>)
-        : Async<ElectrumClient> =
+        : ElectrumClient =
         let jsonRpcClient =
             match certificateValidator with
-            | Some validator -> new JsonRpcTcpClient(fqdn, port, true, validator)
-            | None -> new JsonRpcTcpClient(fqdn, port, true)
-        Handshake jsonRpcClient timeout walletName
+            | Some validator -> new JsonRpcTcpClient(fqdn, port, walletName, timeout, true, validator)
+            | None -> new JsonRpcTcpClient(fqdn, port, walletName, timeout, true)
+        ElectrumClient(jsonRpcClient, timeout)
 
-    // plain TCP (no TLS), kept for backwards compatibility. For real-world use,
-    // prefer CreateClientWithTls (Electrum servers usually listen on 50002 for TLS).
-    let CreateClient (fqdn: string) (port: uint32) (timeout: TimeSpan) (walletName: string): Async<ElectrumClient> =
-        let jsonRpcClient = new JsonRpcTcpClient(fqdn, port)
-        Handshake jsonRpcClient timeout walletName
+    /// Plain TCP (no TLS)
+    let CreateClient (fqdn: string) (port: uint32) (timeout: TimeSpan) (walletName: string): ElectrumClient =
+        let jsonRpcClient = new JsonRpcTcpClient(fqdn, port, walletName, timeout)
+        ElectrumClient(jsonRpcClient, timeout)
 
     let GetBalances (scriptHashes: List<string>) (stratumClient: Async<ElectrumClient>) = async {
         // FIXME: we should rather implement this method in terms of:

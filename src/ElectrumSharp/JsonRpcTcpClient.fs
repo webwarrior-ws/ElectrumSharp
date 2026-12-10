@@ -39,20 +39,43 @@ type JsonRpcTcpClient
     (
         host: string,
         port: uint32,
+        walletName: string,
+        timeout: TimeSpan,
         useTls: bool,
         certificateValidator: Option<TlsCertificateValidator>
     ) =
 
+    // last version of the protocol [1] as of electrum's source code [2] at the time of
+    // writing this... actually this changes relatively rarely (one of the last changes
+    // was for 2.4 version [3] (changes documented here[4])
+    // [1] https://electrumx-spesmilo.readthedocs.io/en/latest/protocol.html
+    // [2] https://github.com/spesmilo/electrum/blob/master/lib/version.py
+    // [3] https://github.com/spesmilo/electrum/commit/118052d81597eff3eb636d242eacdd0437dabdd6
+    // [4] https://electrumx-spesmilo.readthedocs.io/en/latest/protocol-changes.html
+    let PROTOCOL_VERSION_SUPPORTED = Version "1.4"
+
+    static member internal CreateVersion(versionStr: string): Version =
+        let correctedVersion =
+            if (versionStr.EndsWith("+")) then
+                versionStr.Substring(0, versionStr.Length - 1)
+            else
+                versionStr
+        try
+            Version(correctedVersion)
+        with
+        | exn -> raise(Exception("Electrum Server's version disliked by .NET Version class: " + versionStr, exn))
+
     // plain TCP (no TLS) - kept for backwards compatibility
-    new(host: string, port: uint32) = JsonRpcTcpClient(host, port, false, None)
+    new(host: string, port: uint32, walletName: string, timeout: TimeSpan) =
+        JsonRpcTcpClient(host, port, walletName, timeout, false, None)
 
     // TLS with default .NET certificate validation (chain trust + hostname)
-    new(host: string, port: uint32, useTls: bool) =
-        JsonRpcTcpClient(host, port, useTls, None)
+    new(host: string, port: uint32, walletName: string, timeout: TimeSpan, useTls: bool) =
+        JsonRpcTcpClient(host, port, walletName, timeout, useTls, None)
 
     // TLS with custom certificate validation
-    new(host: string, port: uint32, useTls: bool, certificateValidator: TlsCertificateValidator) =
-        JsonRpcTcpClient(host, port, useTls, Some certificateValidator)
+    new(host: string, port: uint32, walletName: string, timeout: TimeSpan, useTls: bool, certificateValidator: TlsCertificateValidator) =
+        JsonRpcTcpClient(host, port, walletName, timeout, useTls, Some certificateValidator)
 
     member __.Host with get() = host
 
@@ -114,6 +137,15 @@ type JsonRpcTcpClient
             rpcClient.Disconnected.AddHandler disconnectHandler
 
             rpcClient.StartListening()
+
+            // perform handshake
+            let! _versionResponse =
+                rpcClient.InvokeAsync<array<string>>(
+                    "server.version" ,
+                    [| walletName; PROTOCOL_VERSION_SUPPORTED.ToString() |]
+                )
+                |> Async.AwaitTask
+                |> WithTimeout timeout
 
             let! response =
                 rpcClient.InvokeAsync<'TResult>(method, args) 
