@@ -39,20 +39,42 @@ type JsonRpcTcpClient
     (
         host: string,
         port: uint32,
+        walletName: string,
         useTls: bool,
         certificateValidator: Option<TlsCertificateValidator>
     ) =
 
+    // last version of the protocol [1] as of electrum's source code [2] at the time of
+    // writing this... actually this changes relatively rarely (one of the last changes
+    // was for 2.4 version [3] (changes documented here[4])
+    // [1] https://electrumx-spesmilo.readthedocs.io/en/latest/protocol.html
+    // [2] https://github.com/spesmilo/electrum/blob/master/lib/version.py
+    // [3] https://github.com/spesmilo/electrum/commit/118052d81597eff3eb636d242eacdd0437dabdd6
+    // [4] https://electrumx-spesmilo.readthedocs.io/en/latest/protocol-changes.html
+    let PROTOCOL_VERSION_SUPPORTED = Version "1.4"
+
+    static member internal CreateVersion(versionStr: string): Version =
+        let correctedVersion =
+            if (versionStr.EndsWith("+")) then
+                versionStr.Substring(0, versionStr.Length - 1)
+            else
+                versionStr
+        try
+            Version(correctedVersion)
+        with
+        | exn -> raise(Exception("Electrum Server's version disliked by .NET Version class: " + versionStr, exn))
+
     // plain TCP (no TLS) - kept for backwards compatibility
-    new(host: string, port: uint32) = JsonRpcTcpClient(host, port, false, None)
+    new(host: string, port: uint32, walletName: string) =
+        JsonRpcTcpClient(host, port, walletName, false, None)
 
     // TLS with default .NET certificate validation (chain trust + hostname)
-    new(host: string, port: uint32, useTls: bool) =
-        JsonRpcTcpClient(host, port, useTls, None)
+    new(host: string, port: uint32, walletName: string, useTls: bool) =
+        JsonRpcTcpClient(host, port, walletName, useTls, None)
 
     // TLS with custom certificate validation
-    new(host: string, port: uint32, useTls: bool, certificateValidator: TlsCertificateValidator) =
-        JsonRpcTcpClient(host, port, useTls, Some certificateValidator)
+    new(host: string, port: uint32, walletName: string, useTls: bool, certificateValidator: TlsCertificateValidator) =
+        JsonRpcTcpClient(host, port, walletName, useTls, Some certificateValidator)
 
     member __.Host with get() = host
 
@@ -91,7 +113,7 @@ type JsonRpcTcpClient
                     return raise exn
             }
 
-    member self.Request<'TResult> (method: string) (args: array<obj>) (timeout: TimeSpan): Async<'TResult> = async {
+    member private self.ConnectAndDo<'TResult> (action: JsonRpc -> Async<'TResult>) (timeout: TimeSpan): Async<'TResult> = async {
         try
             use tcpClient = new TcpClient()
             do! tcpClient.ConnectAsync(host, int port) |> Async.AwaitTask
@@ -115,16 +137,11 @@ type JsonRpcTcpClient
 
             rpcClient.StartListening()
 
-            let! response =
-                rpcClient.InvokeAsync<'TResult>(method, args) 
-                |> Async.AwaitTask
-                |> WithTimeout timeout
+            let! result = action rpcClient
 
             rpcClient.Disconnected.RemoveHandler disconnectHandler
 
-            match response with
-            | Some value -> return value
-            | None -> return raise (CommunticationFailedException "RPC call timed out")
+            return result
         with
         | exn ->
             match Fsdk.FSharpUtil.FindException<RemoteRpcException> exn with
@@ -138,3 +155,44 @@ type JsonRpcTcpClient
                         return raise <| CommunticationFailedException(authExn.Message, authExn)
                     | None -> return raise exn
     }
+
+    member private self.PerformHandshake (rpcClient: JsonRpc) (timeout: TimeSpan) =
+        async {
+            let! versionResponse =
+                rpcClient.InvokeAsync<array<string>>(
+                    "server.version" ,
+                    // new Electrum servers expect version to be in form of [min, max]
+                    [| box walletName; box [| PROTOCOL_VERSION_SUPPORTED.ToString(); PROTOCOL_VERSION_SUPPORTED.ToString() |] |]
+                )
+                |> Async.AwaitTask
+                |> WithTimeout timeout
+
+            match versionResponse with
+                | Some value -> return value
+                | None -> return raise (CommunticationFailedException "RPC call timed out")
+        }
+
+    member self.Request<'TResult> (method: string) (args: array<obj>) (timeout: TimeSpan): Async<'TResult> =
+        let performRequerst (rpcClient: JsonRpc) =
+            async {
+                let! _versionResponse = self.PerformHandshake rpcClient timeout
+
+                let! response =
+                    rpcClient.InvokeAsync<'TResult>(method, args) 
+                    |> Async.AwaitTask
+                    |> WithTimeout timeout
+
+                match response with
+                | Some value -> return value
+                | None -> return raise (CommunticationFailedException "RPC call timed out")
+            }
+
+        self.ConnectAndDo performRequerst timeout
+
+    member self.ServerVersion (timeout: TimeSpan) =
+        let getVersion (rpcClient: JsonRpc) =
+            async {
+                let! response = self.PerformHandshake rpcClient timeout
+                return JsonRpcTcpClient.CreateVersion(response.[1])
+            }
+        self.ConnectAndDo getVersion timeout

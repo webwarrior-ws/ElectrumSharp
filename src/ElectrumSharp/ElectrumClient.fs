@@ -26,26 +26,8 @@ type ElectrumClient (jsonRpcClient: JsonRpcTcpClient, timeout: TimeSpan) =
             [| scriptHash |] 
             timeout
 
-    static member private CreateVersion(versionStr: string): Version =
-        let correctedVersion =
-            if (versionStr.EndsWith("+")) then
-                versionStr.Substring(0, versionStr.Length - 1)
-            else
-                versionStr
-        try
-            Version(correctedVersion)
-        with
-        | exn -> raise(Exception("Electrum Server's version disliked by .NET Version class: " + versionStr, exn))
-
-    member self.ServerVersion (clientName: string) (protocolVersion: Version) : Async<Version> = async {
-        let! serverProtocolVersionResponse = 
-            jsonRpcClient.Request<array<string>> 
-                "server.version" 
-                [| clientName; protocolVersion.ToString() |] 
-                timeout
-
-        return ElectrumClient.CreateVersion(serverProtocolVersionResponse.[1])
-    }
+    member self.ServerVersion () : Async<Version> =
+        jsonRpcClient.ServerVersion timeout
 
     member self.BlockchainScriptHashListUnspent (scriptHash: string): Async<array<BlockchainScriptHashListUnspentResult>> =
         jsonRpcClient.Request<array<BlockchainScriptHashListUnspentResult>> 
