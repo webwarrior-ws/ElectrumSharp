@@ -61,3 +61,9 @@ type ElectrumClient (jsonRpcClient: JsonRpcTcpClient, timeout: TimeSpan) =
             "blockchain.transaction.broadcast" 
             [| txInHex |] 
             timeout
+    
+    member self.GetSilentPayments
+        (scanPrivateKeyHex: string)
+        (spendPublicKeyHex: string)
+        (startBlock: int): Async<array<SilentPaymentTransaction>> =
+        jsonRpcClient.GetSilentPayments scanPrivateKeyHex spendPublicKeyHex startBlock timeout

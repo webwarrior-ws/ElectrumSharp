@@ -111,3 +111,13 @@ module Electrum =
         return blockchainTransactionBroadcastResult
     }
 
+    let GetSilentPayments
+        (scanPrivateKeyHex: string)
+        (spendPublicKeyHex: string)
+        (startBlock: int)
+        (stratumClient: Async<ElectrumClient>): Async<array<SilentPaymentTransaction>> = async {
+        let! stratumClient = stratumClient
+        let! silentPaymentsResult = stratumClient.GetSilentPayments scanPrivateKeyHex spendPublicKeyHex startBlock
+        return silentPaymentsResult
+    }
+

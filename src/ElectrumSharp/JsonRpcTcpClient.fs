@@ -35,6 +35,33 @@ type CommunticationFailedException =
 /// validation logic here (e.g. certificate pinning by public key/hash).
 type TlsCertificateValidator = X509Certificate2 -> bool
 
+type BlockchainSilentpaymentsSubscribeResponse =
+    {
+        address: string
+        labels: array<int>
+        start_height: int
+    }
+
+type SilentPaymentTransaction =
+    {
+        height: int
+        tx_hash: string
+        tweak_key: string
+    }
+
+type SilentPaymentProcessor() =
+    member val Finished = false with get, set
+    member val Transactions = ResizeArray<SilentPaymentTransaction>() with get
+
+    [<JsonRpcMethod("blockchain.silentpayments.subscribe")>]
+    member self.ProcessSilentpaymentsSubscribeEvent 
+        (_: BlockchainSilentpaymentsSubscribeResponse,
+        progress: float,
+        history: array<SilentPaymentTransaction>) =
+        if progress >= 1.0 then
+            self.Finished <- true
+        self.Transactions.AddRange history
+
 type JsonRpcTcpClient
     (
         host: string,
@@ -135,8 +162,6 @@ type JsonRpcTcpClient
         
             rpcClient.Disconnected.AddHandler disconnectHandler
 
-            rpcClient.StartListening()
-
             let! result = action rpcClient
 
             rpcClient.Disconnected.RemoveHandler disconnectHandler
@@ -158,6 +183,9 @@ type JsonRpcTcpClient
 
     member private self.PerformHandshake (rpcClient: JsonRpc) (timeout: TimeSpan) =
         async {
+            // This call is here because AddLocalRpcTarget or similar calls on rpcClient must occur before it.
+            rpcClient.StartListening()
+
             let! versionResponse =
                 rpcClient.InvokeAsync<array<string>>(
                     "server.version" ,
@@ -196,3 +224,35 @@ type JsonRpcTcpClient
                 return JsonRpcTcpClient.CreateVersion(response.[1])
             }
         self.ConnectAndDo getVersion timeout
+
+    member self.GetSilentPayments
+        (scanPrivateKeyHex: string)
+        (spendPublicKeyHex: string)
+        (startBlock: int)
+        (timeout: TimeSpan) =
+        let receiveSilentPayments (rpcClient: JsonRpc) =
+            async {
+                let silentPaymentsProcessor = SilentPaymentProcessor()
+                rpcClient.AddLocalRpcTarget silentPaymentsProcessor
+
+                let! _versionResponse = self.PerformHandshake rpcClient timeout
+
+                let subscribeArgs = [| box scanPrivateKeyHex; box spendPublicKeyHex; box startBlock |]
+                let! subscribeResponse =
+                    rpcClient.InvokeAsync<BlockchainSilentpaymentsSubscribeResponse>("blockchain.silentpayments.subscribe", subscribeArgs) 
+                    |> Async.AwaitTask
+                    |> WithTimeout timeout
+
+                match subscribeResponse with
+                | None -> return raise (CommunticationFailedException "blockchain.silentpayments.subscribe call timed out")
+                | Some _response ->
+                    let start = System.DateTime.Now
+                    while not silentPaymentsProcessor.Finished do
+                        do! Async.Sleep (TimeSpan.FromSeconds 0.1)
+                        if System.DateTime.Now - start > timeout then
+                            return raise (CommunticationFailedException "Waiting for silent payments history timed out")
+
+                    return silentPaymentsProcessor.Transactions.ToArray()
+            }
+
+        self.ConnectAndDo receiveSilentPayments timeout
